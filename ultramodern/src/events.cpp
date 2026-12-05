@@ -983,6 +983,20 @@ extern "C" void ultramodern_get_vi_debug_state(
     if (status)     *status = events_context.vi.regs.VI_STATUS_REG;
 }
 
+// Run audio tasks on the submitting thread, so they read RDRAM as it was when
+// the game started them (the RSP runs a task right away on hardware). Queued,
+// they ran later on the SP task thread while game threads kept writing memory
+// the task reads; in Pokemon Stadium that put static on every announcer line
+// (PSR issue #10). The SP task thread still sends completion.
+// PSR_AUDIO_RUN_AT_SUBMIT=0 restores the queued behavior.
+static bool audio_runs_at_submit() {
+    static const bool on = [] {
+        const char* e = std::getenv("PSR_AUDIO_RUN_AT_SUBMIT");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+
 void sp_complete(uint32_t task_type) {
     uint8_t* rdram = events_context.rdram;
     recomp_rsp_mark_sp_task_complete(rdram, task_type);
@@ -1045,6 +1059,10 @@ void task_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_r
             return;
         }
 
+#ifndef N64_COSIM
+        // Already executed in submit_rsp_task (PSR_AUDIO_RUN_AT_SUBMIT).
+        if (!(task->t.type == M_AUDTASK && audio_runs_at_submit()))
+#endif
         (void)run_rsp_task_or_warn(PASS_RDRAM task);
 
 #ifndef N64_COSIM
@@ -1395,6 +1413,9 @@ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
         (void)run_rsp_task_or_warn(PASS_RDRAM task);
         cosim_schedule_rcp_event(CosimRcpEventKind::SpComplete, task->t.type, cosim_rsp_sp_delay());
 #else
+        if (task->t.type == M_AUDTASK && audio_runs_at_submit()) {
+            (void)run_rsp_task_or_warn(PASS_RDRAM task);
+        }
         events_context.sp_task_queue.enqueue(task);
 #endif
     }
