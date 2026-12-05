@@ -158,6 +158,18 @@ void recomp::mirror_rom_to_kseg1(uint8_t* rdram) {
     }
 }
 
+static std::vector<uint8_t> rom_extension;
+
+bool recomp::patch_rom(uint32_t rom_offset, const uint8_t* data, size_t size) {
+    if (rom_offset > rom.size() || size > rom.size() - rom_offset) return false;
+    std::memcpy(rom.data() + rom_offset, data, size);
+    return true;
+}
+
+void recomp::set_rom_extension(std::vector<uint8_t> data) {
+    rom_extension = std::move(data);
+}
+
 std::span<const uint8_t> recomp::get_rom() {
     return rom;
 }
@@ -300,6 +312,14 @@ void recomp::do_rom_read(uint8_t* rdram, gpr ram_address, uint32_t physical_addr
     // diagnostic data flowing — the underlying pointer corruption
     // still needs root-cause investigation.
     const uint32_t rom_off = physical_addr - recomp::rom_base;
+    if (rom_off >= recomp::rom_extension_base &&
+        rom_off - recomp::rom_extension_base + num_bytes <= rom_extension.size()) {
+        const uint8_t* src = rom_extension.data() + (rom_off - recomp::rom_extension_base);
+        for (size_t copied = 0; copied < num_bytes; ++copied) {
+            MEM_B(copied, ram_address) = src[copied];
+        }
+        return;
+    }
     if (rom_off >= rom.size() || rom_off + num_bytes > rom.size()) {
         static int s_logged = 0;
         if (s_logged < 8) {

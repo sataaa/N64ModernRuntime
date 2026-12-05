@@ -97,6 +97,12 @@ namespace recomp {
     bool is_rom_loaded();
     void set_rom_contents(std::vector<uint8_t>&& new_rom);
     std::span<const uint8_t> get_rom();
+    // Game-side data overlays (e.g. another language's text). patch_rom overwrites
+    // bytes of the loaded ROM in place; set_rom_extension serves extra data to PI
+    // reads at ROM offsets from rom_extension_base (past the 32 MB cart).
+    constexpr uint32_t rom_extension_base = 0x02000000;
+    bool patch_rom(uint32_t rom_offset, const uint8_t* data, size_t size);
+    void set_rom_extension(std::vector<uint8_t> data);
     // Mirror ROM into rdram's kseg1 region so direct MIPS reads of
     // cart vaddrs (e.g. lw $t1, 0xB0000E38) return correct bytes.
     // Call once after rdram is allocated. Without this, ROM-checksum
