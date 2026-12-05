@@ -4802,18 +4802,35 @@ namespace {
     thread_local int      s_fragment_input_sp = 0;
 }
 
+// The depth never goes below zero: an exit without a matching entry (a pop too many)
+// used to leave it at -1, and the next push then wrote before the array. Entries past
+// the array's end are counted, so that pops still pair with pushes, but not stored.
 extern "C" void librecomp_fragment_input_push(uint32_t input) {
-    if (s_fragment_input_sp < kFragmentInputStackDepth) {
+    if (s_fragment_input_sp >= 0 && s_fragment_input_sp < kFragmentInputStackDepth) {
         s_fragment_input_stack[s_fragment_input_sp] = input;
     }
     s_fragment_input_sp++;
 }
 
-extern "C" uint32_t librecomp_fragment_input_pop(void) {
+// Pops the matching push into *input. False when there is none, or when it was past
+// the array's end and so was never stored.
+static bool fragment_input_pop(uint32_t* input) {
+    if (s_fragment_input_sp <= 0) {
+        s_fragment_input_sp = 0;
+        return false;
+    }
     s_fragment_input_sp--;
-    int idx = (s_fragment_input_sp >= 0 && s_fragment_input_sp < kFragmentInputStackDepth)
-        ? s_fragment_input_sp : 0;
-    return s_fragment_input_stack[idx];
+    if (s_fragment_input_sp >= kFragmentInputStackDepth) {
+        return false;
+    }
+    *input = s_fragment_input_stack[s_fragment_input_sp];
+    return true;
+}
+
+extern "C" uint32_t librecomp_fragment_input_pop(void) {
+    uint32_t input = 0;
+    (void)fragment_input_pop(&input);
+    return input;
 }
 
 // Unified fragment-vaddr resolver. Pops the matching push_input from
@@ -4834,7 +4851,10 @@ extern "C" uint32_t librecomp_fragment_input_pop(void) {
 extern "C" uint32_t librecomp_fragment_resolve_exit(
     uint32_t game_result, uint32_t data_ctx_addr)
 {
-    const uint32_t input = librecomp_fragment_input_pop();
+    uint32_t input = 0;
+    if (!fragment_input_pop(&input)) {
+        return game_result;
+    }
 
     // Step 1: synthetic-fragment pool (highest priority). For inputs in
     // the per-variant synthetic-vram range, resolve via the parallel
