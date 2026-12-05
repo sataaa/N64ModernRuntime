@@ -10,6 +10,7 @@
 //
 // ---------------------------------------------------------------------
 #include "librecomp/gbcart.hpp"
+#include "librecomp/diagnostic_files.hpp"
 
 #include <algorithm>
 #include <array>
@@ -785,6 +786,9 @@ void close_all() {
 }
 
 void ring_dump(const char* path, int tail) {
+    if (!recomp::diagnostic_files) {
+        return;
+    }
     std::scoped_lock lock(port_mutex);
     std::ofstream f(path, std::ios::trunc);
     if (!f) {

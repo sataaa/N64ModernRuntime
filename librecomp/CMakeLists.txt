@@ -92,6 +92,14 @@ endif()
 option(RECOMP_NO_DIAGNOSTIC_FILES "Never create log, dump or manifest files" OFF)
 if (RECOMP_NO_DIAGNOSTIC_FILES)
     target_compile_definitions(librecomp PUBLIC RECOMP_NO_DIAGNOSTIC_FILES)
+    target_compile_definitions(ultramodern PUBLIC RECOMP_NO_DIAGNOSTIC_FILES)
+endif()
+
+# Without TinyCC, functions the static build missed run in the interpreter, and
+# libtcc is never loaded, even when one lies beside the program.
+option(RECOMP_NO_TCC "Never load libtcc for functions missing from the static build" OFF)
+if (RECOMP_NO_TCC)
+    target_compile_definitions(librecomp PRIVATE RECOMP_NO_TCC)
 endif()
 
 if (WIN32)

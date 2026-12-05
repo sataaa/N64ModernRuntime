@@ -2813,6 +2813,9 @@ static bool interp_loud_enabled() {
 }
 
 static FILE* open_interp_log(const char* mode) {
+    if (!recomp::diagnostic_files) {
+        return nullptr;
+    }
     std::string path = cache_subdir("coverage") + "/interp_fallbacks.jsonl";
     return fopen(path.c_str(), mode);
 }
@@ -3608,6 +3611,11 @@ static recomp_func_t* codegen_function(N64Recomp::Context& ctx, uint32_t vram,
         {"fesetround",                     (const void*)&fesetround},
         {"fegetround",                     (const void*)&fegetround},
     };
+#ifdef RECOMP_NO_TCC
+    (void)ctx; (void)vram; (void)entry_out; (void)out_code_size; (void)syms;
+    err = "built without TinyCC";
+    return nullptr;
+#else
     std::vector<int32_t> secaddrs = { (int32_t)vram };
     TccToolchain tk; tk.toolchain_dir = tcc_toolchain_dir();
     TccRecompOutput tcc_out = recompile_function_tcc(ctx, 0, syms, secaddrs, tk);
@@ -3619,6 +3627,7 @@ static recomp_func_t* codegen_function(N64Recomp::Context& ctx, uint32_t vram,
     if (out_code_size) *out_code_size = tcc_out.code_size;
     entry_out.tcc_output = std::make_unique<TccRecompOutput>(std::move(tcc_out));
     return fn;
+#endif
 }
 
 static recomp_func_t* jit_compile_inner(uint32_t vram, uint8_t* rdram,

@@ -66,7 +66,12 @@ extern "C" size_t ultramodern_ai_submit_event_size(void) {
 // records, payloads included. Returns records written or -1.
 extern "C" int64_t ultramodern_ai_submit_dump(const char* path) {
     std::lock_guard<std::mutex> lk(g_ai_submit_mtx);
+#ifdef RECOMP_NO_DIAGNOSTIC_FILES
+    (void)path;
+    FILE* f = nullptr;
+#else
     FILE* f = fopen(path, "wb");
+#endif
     if (!f) return -1;
     const uint64_t s = g_ai_submit_seq.load(std::memory_order_relaxed);
     const size_t available =
