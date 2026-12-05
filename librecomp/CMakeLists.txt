@@ -88,6 +88,12 @@ if (PSR_TCC_DEV_TOOLS)
     message(STATUS "librecomp: PSR_TCC_DEV_TOOLS=ON — tcc A/B + force-run harness compiled in (dev only)")
 endif()
 
+# For programs that may only write the files they were told to write.
+option(RECOMP_NO_DIAGNOSTIC_FILES "Never create log, dump or manifest files" OFF)
+if (RECOMP_NO_DIAGNOSTIC_FILES)
+    target_compile_definitions(librecomp PUBLIC RECOMP_NO_DIAGNOSTIC_FILES)
+endif()
+
 if (WIN32)
     add_compile_definitions(NOMINMAX)
 endif()

@@ -19,6 +19,7 @@
 //
 // ---------------------------------------------------------------------
 
+#include "librecomp/diagnostic_files.hpp"
 #include <atomic>
 #include <algorithm>
 #include <cassert>
@@ -334,7 +335,7 @@ extern "C" int64_t recomp_rsp_dma_dump(const char* path) {
     uint64_t count = std::min<uint64_t>(write_index, g_rsp_dma_trace_cap);
     uint64_t start = write_index - count;
 
-    FILE* f = std::fopen(path, "wb");
+    FILE* f = recomp::open_diagnostic_file(path, "wb");
     if (f == nullptr) {
         return -1;
     }
@@ -486,7 +487,7 @@ bool recomp::rsp::run_task(uint8_t* rdram, const OSTask* task) {
                 }
                 fprintf(stderr, "\n");
                 // Save the cmd list to a file for offline simulation.
-                FILE* f = fopen("audio_task_corrupt.bin", "wb");
+                FILE* f = recomp::open_diagnostic_file("audio_task_corrupt.bin", "wb");
                 if (f) {
                     uint32_t paddr = (uint32_t)task->t.data_ptr & 0xFFFFFF;
                     uint32_t size  = (uint32_t)task->t.data_size;

@@ -94,6 +94,10 @@ namespace recomp {
     bool load_stored_rom(std::u8string& game_id);
     RomValidationError select_rom(const std::filesystem::path& rom_path, std::u8string& game_id);
     bool is_rom_valid(std::u8string& game_id);
+    // For programs that are handed their files by someone else. The ROM is used from memory, no copy of it is
+    // stored, and mods are neither looked for nor given a folder. Call after register_game and before start.
+    // Returns false if the ROM isn't the one the game expects.
+    bool provide_rom(const std::u8string& game_id, std::vector<uint8_t>&& rom_data);
     bool is_rom_loaded();
     void set_rom_contents(std::vector<uint8_t>&& new_rom);
     std::span<const uint8_t> get_rom();

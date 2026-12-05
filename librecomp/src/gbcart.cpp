@@ -59,6 +59,9 @@ namespace {
         }
     }
 
+    // Set by close_all. Guarded by port_mutex.
+    bool saves_closed = false;
+
     struct Cartridge {
         std::filesystem::path rom_path;
         std::filesystem::path save_path;
@@ -258,7 +261,7 @@ namespace {
         }
 
         void flush_save() {
-            if (!dirty || save_path.empty()) {
+            if (saves_closed || !dirty || save_path.empty()) {
                 return;
             }
             std::ofstream file(save_path, std::ios::binary | std::ios::trunc);
@@ -554,6 +557,16 @@ void flush_all() {
             p.cart.flush_save();
         }
     }
+}
+
+void close_all() {
+    std::scoped_lock lock(port_mutex);
+    for (Port& p : ports) {
+        if (p.configured) {
+            p.cart.flush_save();
+        }
+    }
+    saves_closed = true;
 }
 
 void ring_dump(const char* path, int tail) {

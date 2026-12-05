@@ -15,6 +15,7 @@
 //
 // ---------------------------------------------------------------------
 
+#include "librecomp/diagnostic_files.hpp"
 #include <memory>
 #include <fstream>
 #include <array>
@@ -26,6 +27,7 @@
 #include <cstring>
 #include <string>
 #include <mutex>
+#include <thread>
 #ifdef _WIN32
 #include <windows.h>
 #include <dbghelp.h>
@@ -90,7 +92,7 @@ extern "C" int64_t recomp_pi_fill_dump(const char* path) {
     uint64_t count = std::min<uint64_t>(write_index, kPiFillCap);
     uint64_t start = write_index - count;
 
-    FILE* f = std::fopen(path, "wb");
+    FILE* f = recomp::open_diagnostic_file(path, "wb");
     if (f == nullptr) {
         return -1;
     }
@@ -383,7 +385,26 @@ struct {
     // Used to tell the consumer thread that the saving thread is ready for a file swap.
     moodycamel::LightweightSemaphore swap_file_ready_sempahore;
     std::mutex save_buffer_mutex;
+    // Set when the file belongs to someone else, see set_external_save_file.
+    bool external_file = false;
+    // Counts the writes to the buffer. The file holds the buffer as it was at written_changes.
+    std::atomic<uint64_t> changes = 0;
+    std::atomic<int64_t> last_change_ms = 0;
+    uint64_t written_changes = 0;
+    bool closed = false;
+    // Held while the file is written. Guards the two fields above.
+    std::mutex save_file_mutex;
 } save_context;
+
+static int64_t now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Call with the buffer's lock held.
+static void note_save_change() {
+    save_context.last_change_ms = now_ms();
+    save_context.changes++;
+}
 
 const std::u8string save_folder = u8"saves";
 
@@ -393,7 +414,15 @@ std::filesystem::path ultramodern::get_save_file_path() {
     return save_context.save_file_path;
 }
 
+void ultramodern::set_external_save_file(const std::filesystem::path& path) {
+    save_context.save_file_path = path;
+    save_context.external_file = true;
+}
+
 void set_save_file_path(const std::u8string& subfolder, const std::u8string& name) {
+    if (save_context.external_file) {
+        return;
+    }
     std::filesystem::path dir = config_path / save_folder;
     // A session can redirect saves, e.g. a netplay guest playing on a copy of
     // the host's save that must never overwrite its own.
@@ -406,7 +435,91 @@ void set_save_file_path(const std::u8string& subfolder, const std::u8string& nam
     save_context.save_file_path = dir / (name + u8".bin");
 }
 
+void update_save_file();
+
+// A game saves in many small steps: it erases a part of the memory, then writes it page by
+// page. Waits until no step has followed the last one for a while, but not for ever.
+static void wait_for_end_of_save() {
+    constexpr int64_t quiet_ms = 150, longest_ms = 500;
+    const int64_t start = now_ms();
+    while (now_ms() - save_context.last_change_ms < quiet_ms && now_ms() - start < longest_ms) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
+// Replaces the file in one step, so that a reader or an interrupted write never sees half a save.
+static bool replace_save_file(const std::vector<char>& contents) {
+    const std::filesystem::path& path = save_context.save_file_path;
+    std::filesystem::path temp_path{path};
+    temp_path += u8".temp";
+
+    std::error_code ec;
+    {
+        std::ofstream file{temp_path, std::ios_base::binary | std::ios_base::trunc};
+        file.write(contents.data(), contents.size());
+        file.close();
+        if (!file.good()) {
+            std::filesystem::remove(temp_path, ec);
+            return false;
+        }
+    }
+    // A virus scanner or a backup program may hold the file for a moment.
+    for (int attempt = 0; attempt < 10; attempt++) {
+        std::filesystem::rename(temp_path, path, ec);
+        if (!ec) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    if (ec) {
+        std::fprintf(stderr, "[save] could not replace the save file: %s\n", ec.message().c_str());
+        std::error_code ignored;
+        std::filesystem::remove(temp_path, ignored);
+        return false;
+    }
+    return true;
+}
+
+static bool flush_external_save_file(bool final_flush) {
+    wait_for_end_of_save();
+    std::lock_guard file_lock{ save_context.save_file_mutex };
+    if (save_context.closed) {
+        return save_context.written_changes == save_context.changes;
+    }
+
+    std::vector<char> contents;
+    uint64_t changes;
+    {
+        std::lock_guard lock{ save_context.save_buffer_mutex };
+        changes = save_context.changes;
+        if (changes != save_context.written_changes) {
+            contents = save_context.save_buffer;
+        }
+    }
+    const bool ok = (changes == save_context.written_changes) || replace_save_file(contents);
+    if (ok) {
+        save_context.written_changes = changes;
+    }
+    save_context.closed = final_flush;
+    return ok;
+}
+
+bool ultramodern::flush_save_file(bool final_flush) {
+    if (save_context.external_file) {
+        return flush_external_save_file(final_flush);
+    }
+    update_save_file();
+    return true;
+}
+
 void update_save_file() {
+    if (save_context.external_file) {
+        if (!flush_external_save_file(false)) {
+            ultramodern::error_handling::message_box("Failed to write to the save file.");
+        }
+        return;
+    }
+
     bool saving_failed = false;
     {
         std::ofstream save_file = recomp::open_output_file_with_backup(ultramodern::get_save_file_path(), std::ios_base::binary);
@@ -464,6 +577,7 @@ void save_write_ptr(const void* in, uint32_t offset, uint32_t count) {
     {
         std::lock_guard lock{ save_context.save_buffer_mutex };
         std::memcpy(save_context.save_buffer.data() + offset, in, count);
+        note_save_change();
     }
 
     save_context.write_sempahore.signal();
@@ -477,6 +591,7 @@ void save_write(RDRAM_ARG PTR(void) rdram_address, uint32_t offset, uint32_t cou
         for (uint32_t pos = 0; pos < count; ++pos) {
             save_context.save_buffer[offset + pos] = MEM_B(pos, rdram_address);
         }
+        note_save_change();
     }
 
     save_context.write_sempahore.signal();
@@ -498,6 +613,7 @@ void save_clear(uint32_t start, uint32_t size, char value) {
         std::lock_guard lock{ save_context.save_buffer_mutex };
         auto first = save_context.save_buffer.begin() + start;
         std::fill(first, first + size, value);
+        note_save_change();
     }
 
     save_context.write_sempahore.signal();
@@ -524,14 +640,18 @@ void read_save_file() {
     std::filesystem::path save_file_path = ultramodern::get_save_file_path();
 
     // Ensure the save file directory exists.
-    std::filesystem::create_directories(save_file_path.parent_path());
+    if (!save_context.external_file) {
+        std::filesystem::create_directories(save_file_path.parent_path());
+    }
 
     const char blank_value =
         recomp::get_save_type() == recomp::SaveType::Flashram ? static_cast<char>(0xFF) : 0;
     std::fill(save_context.save_buffer.begin(), save_context.save_buffer.end(), blank_value);
 
     // Read the save file if it exists.
-    std::ifstream save_file = recomp::open_input_file_with_backup(save_file_path, std::ios_base::binary);
+    std::ifstream save_file = save_context.external_file
+        ? std::ifstream{ save_file_path, std::ios_base::binary }
+        : recomp::open_input_file_with_backup(save_file_path, std::ios_base::binary);
     if (save_file.good()) {
         save_file.read(save_context.save_buffer.data(), save_context.save_buffer.size());
     }

@@ -12,6 +12,7 @@
 //
 // ---------------------------------------------------------------------
 
+#include "librecomp/diagnostic_files.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -276,7 +277,7 @@ extern "C" void osSpTaskStartGo_recomp(uint8_t* rdram, recomp_context* ctx) {
                                           task->t.data_size);
     }
     // For debugging
-    if (dump_frame) {
+    if (recomp::diagnostic_files && dump_frame) {
         char addr_str[32];
         constexpr size_t ram_size = 0x800000;
         std::unique_ptr<char[]> ram_unswapped = std::make_unique<char[]>(ram_size);

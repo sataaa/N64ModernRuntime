@@ -66,6 +66,8 @@ std::mutex mod_context_mutex{};
 
 // Global variables
 std::filesystem::path config_path;
+// The ROM came from provide_rom, so nothing in the config path is used.
+static bool rom_provided = false;
 // Maps game_id to the game's entry.
 std::unordered_map<std::u8string, recomp::GameEntry> game_roms {};
 // The global mod context.
@@ -99,6 +101,9 @@ bool recomp::register_game(const recomp::GameEntry& entry) {
 
 void recomp::mods::initialize_mods() {
     N64Recomp::live_recompiler_init();
+    if (rom_provided) {
+        return;
+    }
     std::filesystem::create_directories(config_path / mods_directory);
     std::filesystem::create_directories(config_path / mod_config_directory);
     mod_context->set_mods_config_path(config_path / "mods.json");
@@ -111,6 +116,9 @@ void recomp::mods::register_embedded_mod(const std::string &mod_id, std::span<co
 }
 
 void recomp::mods::scan_mods() {
+    if (rom_provided) {
+        return;
+    }
     std::vector<recomp::mods::ModOpenErrorDetails> mod_open_errors;
     {
         std::lock_guard mod_lock{ mod_context_mutex };
@@ -213,7 +221,21 @@ bool recomp::is_rom_valid(std::u8string& game_id) {
     return valid_game_roms.contains(game_id);
 }
 
+bool recomp::provide_rom(const std::u8string& game_id, std::vector<uint8_t>&& rom_data) {
+    auto find_it = game_roms.find(game_id);
+    if (find_it == game_roms.end() || !check_hash(rom_data, find_it->second.rom_hash)) {
+        return false;
+    }
+    recomp::set_rom_contents(std::move(rom_data));
+    valid_game_roms.insert(game_id);
+    rom_provided = true;
+    return true;
+}
+
 void recomp::check_all_stored_roms() {
+    if (rom_provided) {
+        return;
+    }
     // Any game whose cached ROM still passes the hash check is marked valid.
     for (const auto& rom_entry : game_roms) {
         if (check_stored_rom(rom_entry.second)) {
@@ -223,6 +245,9 @@ void recomp::check_all_stored_roms() {
 }
 
 bool recomp::load_stored_rom(std::u8string& game_id) {
+    if (rom_provided) {
+        return is_rom_valid(game_id);
+    }
     auto find_it = game_roms.find(game_id);
 
     if (find_it == game_roms.end()) {

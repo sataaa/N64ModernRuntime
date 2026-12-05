@@ -123,6 +123,11 @@ void init_thread_cleanup();
 // Saving
 void change_save_file(const std::u8string& subfolder, const std::u8string& name);
 std::filesystem::path get_save_file_path();
+// Uses exactly this file instead of one in the config path. No backup is left next to it. Call before start_game.
+void set_external_save_file(const std::filesystem::path& path);
+// Writes what the game saved so far, if it isn't on disk yet. Returns false if that failed.
+// With final_flush nothing is written after this call, so the file can't change any more.
+bool flush_save_file(bool final_flush = false);
 
 // Thread queues.
 constexpr PTR(PTR(OSThread)) running_queue = (PTR(PTR(OSThread)))-1;

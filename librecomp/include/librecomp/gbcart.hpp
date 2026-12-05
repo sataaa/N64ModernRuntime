@@ -37,6 +37,10 @@ namespace librecomp::gbcart {
     // this is a shutdown backstop (call from the quit path).
     void flush_all();
 
+    // Like flush_all, and no save file is written after it. For a process that
+    // is about to be ended from outside the game's threads.
+    void close_all();
+
     // Diagnostic: dump the always-on block-I/O ring (last `tail` entries + a
     // summary of which ROM banks were read) to `path`. Lets a probe see exactly
     // which cart addresses/banks a feature (e.g. GB Tower's full-cart read) walks

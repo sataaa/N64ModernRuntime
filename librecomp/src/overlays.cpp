@@ -29,6 +29,7 @@
 //
 // ---------------------------------------------------------------------
 
+#include "librecomp/diagnostic_files.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cassert>
@@ -1359,7 +1360,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
                 // Diagnostic dump written to the working directory (next to the
                 // exe for a packaged build) — never an absolute machine path.
                 snprintf(path, sizeof(path), "hash_miss_id_%X.bin", id);
-                FILE* f = fopen(path, "wb");
+                FILE* f = recomp::open_diagnostic_file(path, "wb");
                 if (f) {
                     if (paddr + dump_size <= (8u * 1024u * 1024u)) {
                         for (size_t i = 0; i < dump_size; i++) {
@@ -2114,9 +2115,9 @@ static int32_t g_last_lookup_miss_addr = 0;
 static FILE* open_last_error_log(const char* mode) {
     // Working-directory-relative (next to the exe for a packaged build); fall
     // back to a build/ subdir if one exists. Never an absolute machine path.
-    FILE* f = fopen("last_error.log", mode);
+    FILE* f = recomp::open_diagnostic_file("last_error.log", mode);
     if (f == nullptr) {
-        f = fopen("build/last_error.log", mode);
+        f = recomp::open_diagnostic_file("build/last_error.log", mode);
     }
     return f;
 }
@@ -2705,8 +2706,10 @@ static const std::string& cache_root() {
 // Ensure <root>/<sub> exists and return its path. <sub> may contain '/'.
 static std::string cache_subdir(const std::string& sub) {
     std::string dir = cache_root() + "/" + sub;
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
+    if (recomp::diagnostic_files) {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+    }
     return dir;
 }
 
@@ -2714,21 +2717,21 @@ static FILE* open_runtime_captures(const char* mode) {
     const bool writing = (mode[0] == 'w' || mode[0] == 'a');
     if (writing) {
         std::string path = cache_subdir("coverage") + "/runtime_captures.json";
-        FILE* f = fopen(path.c_str(), mode);
+        FILE* f = recomp::open_diagnostic_file(path.c_str(), mode);
         if (f != nullptr) {
             return f;
         }
         // coverage/ unwritable — fall back to the legacy locations.
     } else {
         std::string covpath = cache_root() + "/coverage/runtime_captures.json";
-        FILE* f = fopen(covpath.c_str(), mode);
+        FILE* f = recomp::open_diagnostic_file(covpath.c_str(), mode);
         if (f != nullptr) {
             return f;
         }
     }
-    FILE* f = fopen("build/runtime_captures.json", mode);
+    FILE* f = recomp::open_diagnostic_file("build/runtime_captures.json", mode);
     if (f == nullptr) {
-        f = fopen("runtime_captures.json", mode);
+        f = recomp::open_diagnostic_file("runtime_captures.json", mode);
     }
     return f;
 }
@@ -3049,7 +3052,7 @@ static void persist_fragment_manifest_locked() {
         return;
     }
     std::string path = cache_subdir("coverage") + "/fragment_manifest.json";
-    FILE* f = fopen(path.c_str(), "w");
+    FILE* f = recomp::open_diagnostic_file(path.c_str(), "w");
     if (f == nullptr) {
         return;
     }
@@ -3087,7 +3090,7 @@ static void ensure_jit_cache_reserved() {
     if (std::filesystem::exists(readme, ec)) {
         return;
     }
-    FILE* f = fopen(readme.c_str(), "w");
+    FILE* f = recomp::open_diagnostic_file(readme.c_str(), "w");
     if (f == nullptr) {
         return;
     }
@@ -3110,7 +3113,7 @@ static void ensure_jit_cache_reserved() {
 // the func_map write lock (init_overlays' FuncMapWriteLock) so the g_frag_cands
 // writes are safe.
 static void load_fragment_manifest() {
-    if (!frag_jit_enabled() || !frag_cache_enabled()) {
+    if (!recomp::diagnostic_files || !frag_jit_enabled() || !frag_cache_enabled()) {
         return;
     }
     std::string path = cache_root() + "/coverage/fragment_manifest.json";
@@ -5626,9 +5629,9 @@ extern "C" void recomp_capture_interp_target(uint32_t addr) {
 // guaranteed reloc offset (pointer-site) from REAL section data rather
 // than guessing addresses.
 extern "C" void recomp_debug_dump_loaded_sections(void) {
-    FILE* f = fopen("build/loaded_sections.json", "w");
+    FILE* f = recomp::open_diagnostic_file("build/loaded_sections.json", "w");
     if (f == nullptr) {
-        f = fopen("loaded_sections.json", "w");
+        f = recomp::open_diagnostic_file("loaded_sections.json", "w");
     }
     if (f == nullptr) {
         return;
