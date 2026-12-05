@@ -435,6 +435,14 @@ void set_save_file_path(const std::u8string& subfolder, const std::u8string& nam
     save_context.save_file_path = dir / (name + u8".bin");
 }
 
+int64_t ultramodern::ms_since_save_change() {
+    return now_ms() - save_context.last_change_ms;
+}
+
+uint64_t ultramodern::save_changes() {
+    return save_context.changes;
+}
+
 void update_save_file();
 
 // A game saves in many small steps: it erases a part of the memory, then writes it page by
@@ -497,8 +505,9 @@ static bool flush_external_save_file(bool final_flush) {
         }
     }
     const bool ok = (changes == save_context.written_changes) || replace_save_file(contents);
-    if (ok) {
+    if (ok && changes != save_context.written_changes) {
         save_context.written_changes = changes;
+        std::fprintf(stderr, "[save] written, last change at %lld\n", static_cast<long long>(save_context.last_change_ms.load()));
     }
     save_context.closed = final_flush;
     return ok;

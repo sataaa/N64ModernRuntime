@@ -128,6 +128,9 @@ void set_external_save_file(const std::filesystem::path& path);
 // Writes what the game saved so far, if it isn't on disk yet. Returns false if that failed.
 // With final_flush nothing is written after this call, so the file can't change any more.
 bool flush_save_file(bool final_flush = false);
+// When the game last changed its save, and how often it did so far.
+int64_t ms_since_save_change();
+uint64_t save_changes();
 
 // Thread queues.
 constexpr PTR(PTR(OSThread)) running_queue = (PTR(PTR(OSThread)))-1;

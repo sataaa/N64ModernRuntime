@@ -13,12 +13,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <string>
+#include <thread>
 #include <vector>
 
 #include "ultramodern/ultramodern.hpp"
@@ -39,12 +42,66 @@ namespace {
         Unsupported,
     };
 
-    std::vector<uint8_t> read_file(const std::filesystem::path& path) {
+    // The whole file, or false when any of it can't be read.
+    bool read_file(const std::filesystem::path& path, std::vector<uint8_t>& out) {
+        out.clear();
         std::ifstream file(path, std::ios::binary);
         if (!file) {
-            return {};
+            return false;
         }
-        return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        file.seekg(0, std::ios::end);
+        const std::streamoff size = file.tellg();
+        file.seekg(0, std::ios::beg);
+        if (!file || size < 0) {
+            return false;
+        }
+        out.resize(static_cast<size_t>(size));
+        if (size > 0 && !file.read(reinterpret_cast<char*>(out.data()), size)) {
+            out.clear();
+            return false;
+        }
+        return true;
+    }
+
+    // path::string() throws when a name doesn't fit the code page of the process.
+    std::string printable(const std::filesystem::path& path) {
+        const std::u8string text = path.u8string();
+        return std::string(text.begin(), text.end());
+    }
+
+    int64_t now_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    // Replaces the file in one step, so that a reader or an interrupted write never
+    // sees half a save.
+    bool replace_file(const std::filesystem::path& path, const std::vector<uint8_t>& contents) {
+        std::filesystem::path temp_path{path};
+        temp_path += u8".temp";
+        std::error_code ec;
+        {
+            std::ofstream file(temp_path, std::ios::binary | std::ios::trunc);
+            file.write(reinterpret_cast<const char*>(contents.data()),
+                       static_cast<std::streamsize>(contents.size()));
+            file.close();
+            if (!file.good()) {
+                std::fprintf(stderr, "[gbcart] failed to write %s\n", printable(temp_path).c_str());
+                std::filesystem::remove(temp_path, ec);
+                return false;
+            }
+        }
+        // A virus scanner or a backup program may hold the file for a moment.
+        for (int attempt = 0; attempt < 10; attempt++) {
+            std::filesystem::rename(temp_path, path, ec);
+            if (!ec) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+        std::fprintf(stderr, "[gbcart] failed to replace %s: %s\n", printable(path).c_str(), ec.message().c_str());
+        std::filesystem::remove(temp_path, ec);
+        return false;
     }
 
     size_t header_ram_size(uint8_t code) {
@@ -59,8 +116,14 @@ namespace {
         }
     }
 
+    // A save is many small writes. It counts as finished this long after the last one.
+    constexpr int64_t quiet_ms = 500;
+    // Writes to scratch memory alone reach the file this often.
+    constexpr int64_t scratch_ms = 5000;
+
     // Set by close_all. Guarded by port_mutex.
     bool saves_closed = false;
+    SaveCheck save_check = nullptr;
 
     struct Cartridge {
         std::filesystem::path rom_path;
@@ -70,7 +133,16 @@ namespace {
         size_t rom_open_bus_start = 0;
         Mbc mbc = Mbc::Unsupported;
         bool ram_enabled = false;
-        bool dirty = false;
+        // Counts the changes of the RAM. The file holds the RAM as it was at written_changes.
+        uint64_t changes = 0;
+        uint64_t written_changes = 0;
+        // The same without bank 0, which games use as scratch memory all the time.
+        uint64_t save_changes = 0;
+        uint64_t written_save_changes = 0;
+        int64_t last_save_change_ms = 0;
+        // Of the save that is being made, for the log.
+        int64_t save_begin_ms = 0;
+        int64_t longest_pause_ms = 0;
         uint8_t rom_bank_low = 1;
         uint8_t bank_high = 0;
         uint8_t ram_bank = 0;
@@ -78,16 +150,15 @@ namespace {
         uint16_t mbc5_rom_bank = 1;
 
         bool load(const std::filesystem::path& configured_rom,
-                  const std::filesystem::path& configured_save) {
+                  const std::filesystem::path& configured_save,
+                  bool require_save, std::string& error) {
             rom_path = configured_rom;
             save_path = configured_save;
-            rom = read_file(rom_path);
-            rom_open_bus_start = rom.size();
-            if (rom.size() < 0x150) {
-                std::fprintf(stderr, "[gbcart] ROM is missing or too small: %s\n",
-                             rom_path.string().c_str());
+            if (!read_file(rom_path, rom) || rom.size() < 0x150) {
+                error = "the ROM is missing, unreadable or too small: " + printable(rom_path);
                 return false;
             }
+            rom_open_bus_start = rom.size();
 
             // Some Gen-1 dumps are padded to the header-declared ROM size with
             // whole unused banks of zeroes. Real Transfer Pak hardware reads that
@@ -104,7 +175,7 @@ namespace {
                     rom_open_bus_start = trailing_zero_start;
                     std::fprintf(stderr,
                                  "[gbcart] trailing zero ROM padding -> open bus from 0x%zX: %s\n",
-                                 rom_open_bus_start, rom_path.string().c_str());
+                                 rom_open_bus_start, printable(rom_path).c_str());
                 }
             }
 
@@ -118,24 +189,34 @@ namespace {
             } else if (type >= 0x19 && type <= 0x1E) {
                 mbc = Mbc::Mbc5;
             } else {
-                std::fprintf(stderr,
-                             "[gbcart] unsupported Game Boy cart type 0x%02X: %s\n",
-                             type, rom_path.string().c_str());
+                char code[8];
+                std::snprintf(code, sizeof(code), "0x%02X", type);
+                error = std::string("unsupported Game Boy cart type ") + code + ": " + printable(rom_path);
                 return false;
             }
 
-            if (!save_path.empty()) {
-                ram = read_file(save_path);
-            }
+            // A save that can't be read must not look like a new cartridge: the game
+            // would write a blank one over it.
             const size_t declared_ram = header_ram_size(rom[0x149]);
+            std::error_code ec;
+            const bool exists = !save_path.empty() && std::filesystem::exists(save_path, ec);
+            if ((exists || ec || require_save) && !read_file(save_path, ram)) {
+                error = "the save can't be read: " + printable(save_path);
+                return false;
+            }
+            if (require_save && ram.size() != declared_ram) {
+                error = "the save has " + std::to_string(ram.size()) + " bytes instead of " +
+                        std::to_string(declared_ram) + ": " + printable(save_path);
+                return false;
+            }
             if (ram.size() < declared_ram) {
                 ram.resize(declared_ram, 0xFF);
             }
 
             std::fprintf(stderr,
                          "[gbcart] loaded ROM %s (%zu bytes, type 0x%02X), save %s (%zu bytes)\n",
-                         rom_path.string().c_str(), rom.size(), type,
-                         save_path.empty() ? "(none)" : save_path.string().c_str(), ram.size());
+                         printable(rom_path).c_str(), rom.size(), type,
+                         save_path.empty() ? "(none)" : printable(save_path).c_str(), ram.size());
             return true;
         }
 
@@ -200,10 +281,7 @@ namespace {
             if (mbc == Mbc::RomOnly) {
                 if (address >= 0xA000 && address < 0xC000 && !ram.empty()) {
                     const size_t index = address - 0xA000;
-                    if (index < ram.size() && ram[index] != value) {
-                        ram[index] = value;
-                        dirty = true;
-                    }
+                    write_ram(index, value);
                 }
                 return;
             }
@@ -253,28 +331,41 @@ namespace {
             }
             if (address >= 0xA000 && address < 0xC000 && ram_enabled) {
                 const size_t index = selected_ram_offset(address);
-                if (index < ram.size() && ram[index] != value) {
-                    ram[index] = value;
-                    dirty = true;
-                }
+                write_ram(index, value);
             }
         }
 
-        void flush_save() {
-            if (saves_closed || !dirty || save_path.empty()) {
+        void write_ram(size_t index, uint8_t value) {
+            if (index >= ram.size()) {
                 return;
             }
-            std::ofstream file(save_path, std::ios::binary | std::ios::trunc);
-            if (!file) {
-                std::fprintf(stderr, "[gbcart] failed to write save: %s\n",
-                             save_path.string().c_str());
+            if (index >= 0x2000) {
+                const int64_t now = now_ms(); // the same value again is part of a save, too
+                if (save_begin_ms == 0) {
+                    save_begin_ms = now;
+                    longest_pause_ms = 0;
+                } else {
+                    longest_pause_ms = std::max(longest_pause_ms, now - last_save_change_ms);
+                }
+                last_save_change_ms = now;
+            }
+            if (ram[index] == value) {
                 return;
             }
-            file.write(reinterpret_cast<const char*>(ram.data()),
-                       static_cast<std::streamsize>(ram.size()));
-            if (file) {
-                dirty = false;
+            ram[index] = value;
+            changes++;
+            if (index >= 0x2000) {
+                save_changes++;
             }
+        }
+
+        bool dirty() const {
+            return !save_path.empty() && changes != written_changes;
+        }
+
+        bool settled(int64_t now) const {
+            return now - last_save_change_ms >= quiet_ms &&
+                   (save_check == nullptr || save_path.empty() || save_check(ram.data(), ram.size()));
         }
     };
 
@@ -373,8 +464,99 @@ namespace {
         }
     };
 
-    std::array<Port, port_count> ports;
-    std::mutex port_mutex;
+    // Never destroyed: the writer thread uses them until the process ends.
+    std::array<Port, port_count>& ports = *new std::array<Port, port_count>;
+    std::mutex& port_mutex = *new std::mutex;
+    // Held while files are written, so that an older state never replaces a newer one.
+    // Taken before port_mutex.
+    std::mutex& file_mutex = *new std::mutex;
+
+    // Caller holds port_mutex.
+    bool all_settled() {
+        const int64_t now = now_ms();
+        return std::all_of(ports.begin(), ports.end(),
+                           [&](const Port& p) { return !p.configured || p.cart.settled(now); });
+    }
+
+    // Writes every cartridge that changed. With only_settled it does nothing while one is
+    // being written to: a trade changes two of them.
+    std::array<bool, port_count> write_saves(bool only_settled, bool close) {
+        std::array<bool, port_count> ok;
+        ok.fill(true);
+        std::scoped_lock file_lock(file_mutex);
+        struct Pending {
+            std::filesystem::path path;
+            std::vector<uint8_t> contents;
+            uint64_t changes = 0, save_changes = 0;
+        };
+        std::array<Pending, port_count> pending;
+        {
+            std::scoped_lock lock(port_mutex);
+            if (only_settled && !all_settled()) {
+                return ok;
+            }
+            for (int i = 0; i < port_count; i++) {
+                const Cartridge& cart = ports[i].cart;
+                if (!ports[i].configured || !cart.dirty()) {
+                    continue;
+                }
+                if (saves_closed) {
+                    ok[i] = false;
+                    continue;
+                }
+                pending[i] = {cart.save_path, cart.ram, cart.changes, cart.save_changes};
+            }
+            saves_closed = saves_closed || close;
+        }
+        for (int i = 0; i < port_count; i++) {
+            if (pending[i].path.empty()) {
+                continue;
+            }
+            ok[i] = replace_file(pending[i].path, pending[i].contents);
+            if (ok[i]) {
+                std::scoped_lock lock(port_mutex);
+                // The port may have got another cartridge meanwhile.
+                if (ports[i].cart.save_path == pending[i].path) {
+                    ports[i].cart.written_changes = pending[i].changes;
+                    ports[i].cart.written_save_changes = pending[i].save_changes;
+                }
+            }
+        }
+        return ok;
+    }
+
+    // Brings the files up to date while the game runs, for the case that it crashes.
+    void writer_main() {
+        int64_t last_write = now_ms();
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            bool due = false;
+            {
+                std::scoped_lock lock(port_mutex);
+                for (const Port& p : ports) {
+                    due = due || (p.configured && p.cart.dirty() &&
+                                  (p.cart.save_changes != p.cart.written_save_changes ||
+                                   now_ms() - last_write >= scratch_ms));
+                }
+                const bool settled = all_settled();
+                due = due && !saves_closed && settled;
+                for (int i = 0; settled && i < port_count; i++) {
+                    Cartridge& cart = ports[i].cart;
+                    if (cart.save_begin_ms != 0) {
+                        std::fprintf(stderr, "[gbcart] port %d: saved in %lld ms, longest pause %lld ms, done at %lld\n",
+                                     i + 1, static_cast<long long>(cart.last_save_change_ms - cart.save_begin_ms),
+                                     static_cast<long long>(cart.longest_pause_ms),
+                                     static_cast<long long>(cart.last_save_change_ms));
+                        cart.save_begin_ms = 0;
+                    }
+                }
+            }
+            if (due) {
+                write_saves(true, false);
+                last_write = now_ms();
+            }
+        }
+    }
 
     // ---- Always-on diagnostic ring (Transfer Pak block I/O) -------------------
     // Records every read_block/write_block with the cart's bank state so a probe
@@ -426,21 +608,36 @@ namespace {
     }
 }
 
-void set_cart(int port, const std::filesystem::path& rom, const std::filesystem::path& save) {
+bool set_cart(int port, const std::filesystem::path& rom, const std::filesystem::path& save,
+              bool require_save, std::string* error) {
     if (port < 0 || port >= port_count) {
-        return;
+        return false;
     }
+    write_saves(false, false); // of the cartridge that goes
     std::scoped_lock lock(port_mutex);
     Port& p = ports[port];
-    if (rom.empty()) {
-        p = Port{}; // clear
-        return;
-    }
     p = Port{};
-    p.configured = p.cart.load(rom, save);
-    if (p.configured) {
-        std::fprintf(stderr, "[gbcart] port %d configured\n", port + 1);
+    if (rom.empty()) {
+        return true; // cleared
     }
+    std::string problem;
+    p.configured = p.cart.load(rom, save, require_save, problem);
+    if (!p.configured) {
+        std::fprintf(stderr, "[gbcart] port %d: %s\n", port + 1, problem.c_str());
+        if (error != nullptr) {
+            *error = problem;
+        }
+        return false;
+    }
+    std::fprintf(stderr, "[gbcart] port %d configured\n", port + 1);
+    static std::once_flag writer_once;
+    std::call_once(writer_once, [] { std::thread(writer_main).detach(); });
+    return true;
+}
+
+void set_save_check(SaveCheck check) {
+    std::scoped_lock lock(port_mutex);
+    save_check = check;
 }
 
 bool has_pak(int port) {
@@ -546,26 +743,44 @@ int write_block(int port, uint16_t block_address, const uint8_t* data) {
             wp.cart.ram_enabled, wp.cart.ram_bank, byte_address, hx);
     }
     ring_append(port, 1, block_address, data[0]);
-    ports[port].cart.flush_save();
     return 0;
 }
 
-void flush_all() {
+bool saves_settled() {
     std::scoped_lock lock(port_mutex);
-    for (Port& p : ports) {
-        if (p.configured) {
-            p.cart.flush_save();
-        }
+    return all_settled();
+}
+
+uint64_t save_changes() {
+    std::scoped_lock lock(port_mutex);
+    uint64_t sum = 0;
+    for (const Port& p : ports) {
+        sum += p.cart.save_changes;
     }
+    return sum;
+}
+
+bool read_ram(int port, size_t offset, size_t size, uint8_t* out) {
+    std::scoped_lock lock(port_mutex);
+    if (port < 0 || port >= port_count || !ports[port].configured) {
+        return false;
+    }
+    const std::vector<uint8_t>& ram = ports[port].cart.ram;
+    if (offset > ram.size() || size > ram.size() - offset) {
+        return false;
+    }
+    std::copy_n(ram.begin() + static_cast<ptrdiff_t>(offset), size, out);
+    return true;
+}
+
+std::array<bool, 4> flush_all() {
+    return write_saves(false, false);
 }
 
 void close_all() {
+    write_saves(true, true);
+    std::scoped_lock file_lock(file_mutex);
     std::scoped_lock lock(port_mutex);
-    for (Port& p : ports) {
-        if (p.configured) {
-            p.cart.flush_save();
-        }
-    }
     saves_closed = true;
 }
 
